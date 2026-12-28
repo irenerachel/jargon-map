@@ -1,15 +1,23 @@
-"""行话清单的小工具：写图解 SVG 和 data.json 时少打字。
+"""行话地图的小工具：写图解 SVG 和 data.json 时少打字。
 
-用法：清单文件夹里放一个 make.py，留着不删，以后改词补图都改它再重跑：
-    import sys; from pathlib import Path
+用法：清单文件夹里放一个 make.py，留着不删（若后续改用 merge.py 增量演进 data.json，以 data.json 为准）：
+    import sys
     sys.path.insert(0, "<本 skill 所在文件夹>/scripts")   # 换成实际路径
     from figlib import *
-    go(slug, title, scope, root, 导图文本, 词文本, figs, 工具文本, 先学文本, 对照文本, next列表, labels=…, guides=…, keys=…)
+    go(slug, title, scope, root, 导图文本, 词文本, figs, 工具文本, 先学文本, 对照文本, next列表,
+       details=精细下钻字典, labels=…, guides=…, keys=…)
 图解一律 viewBox 宽 320；颜色只用 currentColor 和下面几个主题变量，深浅主题都看得清。
 GOOD / WARN / BAD 只给“对、警告、错”这类本身就是讲颜色含义的图用。
 """
-import datetime, json, re, subprocess, sys, xml.dom.minidom
+import datetime
+import json
+import re
+import sys
+import xml.dom.minidom
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build as builder
 
 AC, MK, SOFT, LN = "var(--accent)", "var(--mark)", "var(--accent-soft)", "var(--line)"
 ON = "var(--on,#fff)"  # 压在 AC / MK 色块上的字，浅色主题白、深色主题深
@@ -59,23 +67,40 @@ def box(x, y, w, h, fill="currentColor", op=1, rx=4, extra=""):
     return f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{rx}" fill="{fill}" opacity="{op}" {extra}/>'
 
 
-def term(zh, en, plain, use, tech=None, star=False, adv=False, frm=None, highlights=None):
-    t = {"zh": zh, "en": en, "star": star, "level": "进阶" if adv else "基础", "plain": plain, "use": use}
-    if highlights: t["highlights"] = highlights
-    if tech: t["tech"] = tech
-    if frm: t["from"] = frm
+def term(zh, en, plain, use, tech=None, star=False, adv=False, frm=None, highlights=None, detail=None, level=None):
+    t = {
+        "zh": zh,
+        "en": en,
+        "star": star,
+        "level": level or ("进阶" if adv else "基础"),
+        "plain": plain,
+        "use": use,
+    }
+    if highlights:
+        t["highlights"] = highlights
+    if tech:
+        t["tech"] = tech
+    if frm:
+        t["from"] = frm
+    if detail:
+        t["detail"] = detail
     return t
 
 
-def leaf(name, note):
-    return {"name": name, "note": note}
+def leaf(name, note=""):
+    d = {"name": name}
+    if note:
+        d["note"] = note
+    return d
 
 
 def write(folder, data, figs):
     """figs: {词的中文名: (文件名不带后缀, 图注, svg 字符串)}。校验后写 figs/ 和 data.json。"""
-    folder = Path(folder); (folder / "figs").mkdir(parents=True, exist_ok=True)
-    names = {t["zh"]: t for c in data["categories"] for s in c["subs"] for t in s["terms"]}
-    for zh, (fn, cap, svg) in figs.items():
+    folder = Path(folder)
+    (folder / "figs").mkdir(parents=True, exist_ok=True)
+    norm = builder.normalize_data(data)
+    names = {t["zh"]: t for t, _ in builder.iter_terms(norm) if t.get("zh")}
+    for zh, (fn, cap, svg) in (figs or {}).items():
         if zh not in names:
             raise SystemExit(f"图解对应的词不在清单里：{zh}")
         try:
@@ -84,11 +109,12 @@ def write(folder, data, figs):
             raise SystemExit(f"{fn}.svg 不是合法的 SVG：{e}")
         if re.search(r'<text[^>]*fill="#fff"', svg):
             print(f"提醒：{fn} 有写死的白字，压在主色上请改用 ON")
-        (folder / "figs" / f"{fn}.svg").write_text(svg, encoding="utf-8")
+        (folder / "figs" / f"{fn}.svg").write_text(svg, encoding="utf-8", newline="\n")
         names[zh]["fig"], names[zh]["figcap"] = f"{fn}.svg", cap
-    data.setdefault("updated", datetime.date.today().isoformat())
-    (folder / "data.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    print(f"{len(names)} 个词，{sum(t['level']=='进阶' for t in names.values())} 个进阶，{len(figs)} 张图解 → {folder}/data.json")
+    norm.setdefault("updated", datetime.date.today().isoformat())
+    (folder / "data.json").write_text(json.dumps(norm, ensure_ascii=False, indent=1), encoding="utf-8", newline="\n")
+    adv_cnt = sum(t.get("level") and t.get("level") != "基础" for t in names.values())
+    print(f"{len(names)} 个词，{adv_cnt} 个进阶/细分，{len(figs or {})} 张图解 → {folder}/data.json")
 
 
 # ---------- 画图小件 ----------
@@ -130,47 +156,116 @@ def _cols(line, n):
     return c + [""] * (n - len(c))
 
 
-def terms_from(text):
-    """# 大类 / ## 小类 / 每行一个词：
-    `* 词 | 英文 | 大白话 | 用法 | 怎么实现 | 来自`，行首 * 必学、^ 进阶、- 普通；后两列可省。"""
+def terms_from(text, details=None):
+    """支持 1–3 级弹性分类：
+    # 大类 / ## 二级子类 / ### 三级细分
+    `* 词 | 英文 | 大白话 | 用法 | 怎么实现 | 来自`，行首 * 必学、^ 进阶、- 普通；后两列可省。
+    """
+    details = details or {}
     cats = []
+    cur_l1 = cur_l2 = cur_l3 = None
     for ln in filter(None, (l.strip() for l in text.splitlines())):
-        if ln.startswith("## "): cats[-1]["subs"].append({"name": ln[3:], "terms": []})
-        elif ln.startswith("# "): cats.append({"name": ln[2:], "subs": []})
-        elif ln[:2] in ("* ", "^ ", "- "):
-            c = _cols(ln[2:], 6)
-            if not (c[2] and c[3]): raise SystemExit(f"这行列数不够：{ln[:40]}")
-            if not cats: raise SystemExit("词前面要先有一行 # 大类")
-            if not cats[-1]["subs"]: cats[-1]["subs"].append({"name": "", "terms": []})
-            cats[-1]["subs"][-1]["terms"].append(term(c[0], c[1], c[2], c[3], c[4] or None, ln[0] == "*", ln[0] == "^", c[5] or None))
-        else: raise SystemExit(f"看不懂这一行：{ln[:40]}")
-    for c in cats:  # 小类超过 8 个词、末尾有两个以上进阶词时，自动分出“进阶”小类
-        out = []
-        for sub in c["subs"]:
-            ts = sub["terms"]; k = next((i for i, t in enumerate(ts) if t["level"] == "进阶"), len(ts))
-            if len(ts) > 8 and 2 <= k <= len(ts) - 2 and all(t["level"] == "进阶" for t in ts[k:]):
-                out += [{"name": sub["name"], "terms": ts[:k]}, {"name": "进阶", "terms": ts[k:]}]
-            else: out.append(sub)
-        c["subs"] = out
+        if ln.startswith("### "):
+            if not cur_l1:
+                raise SystemExit("三级分类前面要先有一行 # 大类")
+            if not cur_l2:
+                cur_l2 = {"name": "", "terms": [], "children": []}
+                cur_l1["children"].append(cur_l2)
+            cur_l3 = {"name": ln[4:].strip(), "terms": [], "children": []}
+            cur_l2["children"].append(cur_l3)
+        elif ln.startswith("## "):
+            if not cur_l1:
+                raise SystemExit("二级分类前面要先有一行 # 大类")
+            cur_l2 = {"name": ln[3:].strip(), "terms": [], "children": []}
+            cur_l1["children"].append(cur_l2)
+            cur_l3 = None
+        elif ln.startswith("# "):
+            cur_l1 = {"name": ln[2:].strip(), "terms": [], "children": []}
+            cats.append(cur_l1)
+            cur_l2 = cur_l3 = None
+        elif ln[:3] in ("*^ ", "^* ") or ln[:2] in ("* ", "^ ", "- "):
+            is_both = ln[:3] in ("*^ ", "^* ")
+            body = ln[3:] if is_both else ln[2:]
+            c = _cols(body, 6)
+            if not (c[2] and c[3]):
+                raise SystemExit(f"这行列数不够：{ln[:40]}")
+            if not cur_l1:
+                raise SystemExit("词前面要先有一行 # 大类")
+            target = cur_l3 or cur_l2 or cur_l1
+            target["terms"].append(
+                term(
+                    c[0],
+                    c[1],
+                    c[2],
+                    c[3],
+                    c[4] or None,
+                    is_both or ln[0] == "*",
+                    is_both or ln[0] == "^",
+                    c[5] or None,
+                    detail=details.get(c[0]),
+                )
+            )
+        else:
+            raise SystemExit(f"看不懂这一行：{ln[:40]}")
     return cats
 
 
 def map_from(name, text):
-    """每行一枝：`枝名 > 叶=说明; 叶=说明`。"""
+    """支持两种导图写法：
+    1) 单行快写：`枝名 > 叶=说明; 叶=说明`
+    2) 多级缩进大纲（2 空格缩进）：`- 节点：说明` 或 `- 节点=说明`
+    """
+    lines = [l.rstrip() for l in text.splitlines() if l.strip()]
+    if not lines:
+        return {"name": name, "children": []}
+    if any(l.lstrip().startswith("- ") for l in lines):
+        root = {"name": name, "children": []}
+        stack = [(-1, root)]
+        for raw in lines:
+            indent = len(raw) - len(raw.lstrip(" "))
+            body = raw.lstrip(" ")
+            if body.startswith("- "):
+                body = body[2:].strip()
+            if "：" in body:
+                n_name, note = body.split("：", 1)
+            elif "=" in body:
+                n_name, note = body.split("=", 1)
+            else:
+                n_name, note = body, ""
+            node_obj = leaf(n_name.strip(), note.strip())
+            while len(stack) > 1 and stack[-1][0] >= indent:
+                stack.pop()
+            stack[-1][1].setdefault("children", []).append(node_obj)
+            stack.append((indent, node_obj))
+        return root
+
     kids = []
-    for ln in filter(None, (l.strip() for l in text.splitlines())):
+    for ln in (l.strip() for l in lines):
         b, rest = ln.split(" > ", 1)
-        kids.append({"name": b, "children": [leaf(*map(str.strip, x.split("=", 1))) for x in rest.split(";") if x.strip()]})
+        leaves = []
+        for x in rest.split(";"):
+            x = x.strip()
+            if not x:
+                continue
+            if "=" in x:
+                k, v = map(str.strip, x.split("=", 1))
+                leaves.append(leaf(k, v))
+            else:
+                leaves.append(leaf(x))
+        kids.append({"name": b.strip(), "children": leaves})
     return {"name": name, "children": kids}
 
 
 def rows(text, *keys):
     """每行一条，列用 ` | ` 隔开，按 keys 变成字典；`[组名]` 单独一行表示下面的都属于这一组。"""
     out, g = [], None
-    for ln in filter(None, (l.strip() for l in text.splitlines())):
-        if ln.startswith("[") and ln.endswith("]"): g = ln[1:-1]; continue
+    for ln in filter(None, (l.strip() for l in (text or "").splitlines())):
+        if ln.startswith("[") and ln.endswith("]"):
+            g = ln[1:-1]
+            continue
         d = dict(zip(keys, _cols(ln, len(keys))))
-        if g: d["group"] = g
+        if g:
+            d["group"] = g
         out.append(d)
     return out
 
@@ -178,9 +273,12 @@ def rows(text, *keys):
 def guides_from(text):
     """`# 任务名 | 做完得到什么`，下面每行一步；按键用反引号包起来。"""
     out = []
-    for ln in filter(None, (l.strip() for l in text.splitlines())):
-        if ln.startswith("# "): n, g = _cols(ln[2:], 2); out.append({"name": n, "goal": g, "steps": []})
-        else: out[-1]["steps"].append(ln)
+    for ln in filter(None, (l.strip() for l in (text or "").splitlines())):
+        if ln.startswith("# "):
+            n, g = _cols(ln[2:], 2)
+            out.append({"name": n, "goal": g, "steps": []})
+        else:
+            out[-1]["steps"].append(ln)
     return out
 
 
@@ -189,17 +287,47 @@ def F(fn, cap, body, h=130):
     return (fn, cap, H(h) + body + "</svg>")
 
 
-def go(slug, title, scope, root, mp, terms, figs, stack, starter, mapping, nxt, figs_level="看情况", tech=True, **extra):
+def go(
+    slug,
+    title,
+    scope,
+    root,
+    mp,
+    terms,
+    figs,
+    stack,
+    starter,
+    mapping,
+    nxt,
+    figs_level="看情况",
+    tech=True,
+    details=None,
+    **extra,
+):
     """纯文本 → data.json、figs/、.md、.html，写在 make.py 所在的文件夹。extra 放 labels / guides / keys。"""
     folder = Path(sys.argv[0]).resolve().parent
-    cats = terms_from(terms)
-    adv = any(t["level"] == "进阶" for c in cats for s in c["subs"] for t in s["terms"])
-    d = {"title": "行话清单：" + title, "file": "行话清单_" + slug, "scope": scope,
-         "options": {"level": "基础+进阶" if adv else "基础", "figs": figs_level, "tech": tech},
-         "mindmap": map_from(root, mp), "categories": cats, "stack": rows(stack, "name", "what", "when"),
-         "starter": rows(starter, "term", "why"), "mapping": rows(mapping, "say", "terms", "ask"), "next": nxt}
-    for m in d["mapping"]: m["ask"] = "“" + m["ask"].strip("“”") + "”"
+    cats = terms_from(terms, details=details)
+    adv = any(t.get("level") and t.get("level") != "基础" for t, _ in builder.iter_terms({"categories": cats}))
+    d = {
+        "title": "行话地图：" + title,
+        "file": "行话地图_" + slug,
+        "scope": scope,
+        "options": {"level": "基础+进阶" if adv else "基础", "figs": figs_level, "tech": tech},
+        "categories": cats,
+    }
+    if root and mp:
+        d["mindmap"] = map_from(root, mp)
+    if stack:
+        d["stack"] = rows(stack, "name", "what", "when")
+    if starter:
+        d["starter"] = rows(starter, "term", "why")
+    if mapping:
+        d["mapping"] = rows(mapping, "say", "terms", "ask")
+        for m in d["mapping"]:
+            m["ask"] = "“" + m["ask"].strip("“”") + "”"
+    if nxt:
+        d["next"] = nxt
     d.update(extra)
     write(folder, d, figs)
     sys.stdout.flush()
-    subprocess.run([sys.executable, str(Path(__file__).with_name("build.py")), str(folder / "data.json")], check=True)
+    builder.build(folder / "data.json")
