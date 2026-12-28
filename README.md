@@ -6,6 +6,17 @@
 
 把想做的事告诉 AI，行话清单会整理出专业术语、白话解释、可直接使用的例句和实现方法，生成一份 **Markdown 文档** 和一个**可离线打开的交互网页**。
 
+## [在线体验 12 个示例](https://irenerachel.github.io/jargon-map/)
+
+点击名称直接打开网页，无需安装。可以先试试「代码转视频」，搜「视差」看看远近景怎么动。
+
+| 创作与开发 | 设计与工具 | 更多场景 |
+| --- | --- | --- |
+| [代码转视频](https://irenerachel.github.io/jargon-map/code-video.html) | [AI 优化产品 UI](https://irenerachel.github.io/jargon-map/ui.html) | [多模态产品交流会](https://irenerachel.github.io/jargon-map/multimodal.html) |
+| [AI 做 3D 游戏](https://irenerachel.github.io/jargon-map/games.html) | [体验设计师](https://irenerachel.github.io/jargon-map/ux.html) | [园林设计](https://irenerachel.github.io/jargon-map/garden.html) |
+| [AI 写小说](https://irenerachel.github.io/jargon-map/fiction.html) | [Figma 操作](https://irenerachel.github.io/jargon-map/figma.html) | [Cosplay](https://irenerachel.github.io/jargon-map/cosplay.html) |
+| [前端开发](https://irenerachel.github.io/jargon-map/frontend.html) | [Blender 操作](https://irenerachel.github.io/jargon-map/blender.html) | [虚幻引擎操作](https://irenerachel.github.io/jargon-map/unreal.html) |
+
 ## 安装
 
 把下面这句话发给你常用的 Agent。只要支持安装 Skill，就可以用。
